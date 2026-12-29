@@ -71,10 +71,14 @@ class FakeClient:
 	tasks: dict | None = None
 	timeline_calls = 0
 	timeline_unavailable = False
+	holiday = False  # nothing planned on any day
+	timetable_answers = True
+	registrations_answer = True
 
 	def __init__(self, session=None, storage=None) -> None:
 		self.auth = FakeAuth()
 		self.authenticated = False
+		self.timetable_answered = self.registrations_answered = False
 
 	async def __aenter__(self):
 		return self
@@ -110,15 +114,17 @@ class FakeClient:
 
 	async def get_schedule(self, pupil_id, start_date, end_date):
 		FakeClient.schedule_calls += 1
+		self.timetable_answered = FakeClient.timetable_answers
+		self.registrations_answered = FakeClient.registrations_answer
 		days = []
 		day = start_date
 		while day <= end_date:
 			regs = []
-			if day.weekday() < 5:
+			if day.weekday() < 5 and not FakeClient.holiday and FakeClient.registrations_answer:
 				regs.append(TimeRegistrationEntry(id=str(day.date()), date=day, start_time=time(8), end_time=time(16)))
 			entries = [
 				TimetableEntry(id=f"{day.date()}{i}", title=title, date=day, subject=title, start_time=time(9 + i), end_time=time(10 + i))
-				for i, title in enumerate(FakeClient.lessons.get(day.date(), []))
+				for i, title in enumerate(FakeClient.lessons.get(day.date(), []) if FakeClient.timetable_answers else [])
 			]
 			days.append(ScheduleDay(date=day, pupil_id=pupil_id, timetable_entries=entries, time_registrations=regs))
 			day += timedelta(days=1)
@@ -184,6 +190,8 @@ def fake_client(freezer):
 	FakeClient.tasks = None
 	FakeClient.timeline_calls = 0
 	FakeClient.timeline_unavailable = False
+	FakeClient.holiday = False
+	FakeClient.timetable_answers = FakeClient.registrations_answer = True
 	with patch("custom_components.infomentor.coordinator.InfoMentorClient", FakeClient):
 		yield FakeClient
 
@@ -824,3 +832,48 @@ async def test_today_and_tomorrow_schedule_describe_days_the_same_way(hass: Home
 	assert tomorrow.attributes["status"] == "preschool_fritids"
 
 	await hass.config_entries.async_unload(entry.entry_id)
+
+
+def _tomorrow(hass: HomeAssistant):
+	return next(s for s in hass.states.async_all("sensor") if s.entity_id.endswith("_tomorrow_schedule"))
+
+
+async def test_holiday_with_nothing_planned_is_a_complete_answer(hass: HomeAssistant) -> None:
+	FakeClient.holiday = True
+	entry = await _setup(hass)
+	coordinator = hass.data[DOMAIN][entry.entry_id]
+	assert coordinator.schedule_is_complete()
+	assert coordinator.missing_schedule_pupils() == []
+	assert _tomorrow(hass).attributes["status"] == "no_activities"
+	assert _tomorrow(hass).attributes["has_school"] is False
+
+
+@pytest.mark.parametrize(("timetable", "registrations"), [(False, True), (True, False), (False, False)])
+async def test_empty_schedule_after_a_failed_request_is_no_answer(hass: HomeAssistant, timetable: bool, registrations: bool) -> None:
+	FakeClient.holiday = True
+	FakeClient.timetable_answers = timetable
+	FakeClient.registrations_answer = registrations
+	entry = await _setup(hass)
+	assert hass.data[DOMAIN][entry.entry_id].missing_schedule_pupils() == [PUPIL_ID]
+	assert _tomorrow(hass).attributes["status"] == "no_data"
+
+
+async def test_failed_timetable_keeps_the_known_lessons(hass: HomeAssistant) -> None:
+	tomorrow = dt_util.now().date() + timedelta(days=1)
+	FakeClient.lessons = {tomorrow: ["Matematik"]}
+	entry = await _setup(hass)
+	coordinator = hass.data[DOMAIN][entry.entry_id]
+	assert _tomorrow(hass).attributes["status"] == "school"
+
+	FakeClient.timetable_answers = False
+	await coordinator.async_refresh()
+	await hass.async_block_till_done()
+	assert coordinator.cached_schedule_pupils() == [PUPIL_ID]
+	assert _tomorrow(hass).attributes["status"] == "school"
+
+
+async def test_pupil_without_a_timetable_is_complete(hass: HomeAssistant) -> None:
+	"""Preschool: InfoMentor refuses the timetable, the registrations are the schedule."""
+	FakeClient.timetable_answers = False
+	entry = await _setup(hass)
+	assert hass.data[DOMAIN][entry.entry_id].schedule_is_complete()

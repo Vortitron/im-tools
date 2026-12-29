@@ -686,7 +686,12 @@ class InfoMentorDataUpdateCoordinator(DataUpdateCoordinator):
 			schedule_days = await self.client.get_schedule(pupil_id, start_date, end_date)
 			
 			# Validate schedule data before accepting it
-			valid_schedule_data = self._validate_schedule_data(schedule_days, pupil_id)
+			valid_schedule_data = self._validate_schedule_data(
+				schedule_days,
+				pupil_id,
+				timetable_answered=self.client.timetable_answered,
+				registrations_answered=self.client.registrations_answered,
+			)
 			
 			if valid_schedule_data:
 				pupil_data["schedule"] = schedule_days
@@ -703,7 +708,7 @@ class InfoMentorDataUpdateCoordinator(DataUpdateCoordinator):
 						
 						# Log diagnostic info if today's schedule shows no activities
 						if not day.has_school and not day.has_preschool_or_fritids:
-							_LOGGER.warning(f"Today's schedule for pupil {pupil_id} shows no activities: "
+							_LOGGER.debug(f"Today's schedule for pupil {pupil_id} shows no activities: "
 										   f"timetable_entries={len(day.timetable_entries)}, "
 										   f"time_registrations={len(day.time_registrations)}")
 						break
@@ -1851,10 +1856,23 @@ class InfoMentorDataUpdateCoordinator(DataUpdateCoordinator):
 		"""List pupils whose schedules fell back to cached data."""
 		return list(self._stale_schedule_pupils)
 
-	def _validate_schedule_data(self, schedule_days: List[ScheduleDay], pupil_id: str) -> bool:
+	def _has_upcoming_lessons(self, pupil_id: str) -> bool:
+		"""True when the schedule we already have shows lessons from today on."""
+		today = _local_now().date()
+		return any(day.has_timetable_entries and day.date.date() >= today for day in self.get_pupil_schedule(pupil_id))
+
+	def _validate_schedule_data(
+		self,
+		schedule_days: List[ScheduleDay],
+		pupil_id: str,
+		*,
+		timetable_answered: bool,
+		registrations_answered: bool,
+	) -> bool:
 		"""Validate the schedule data before accepting it.
 		
 		Returns True if the schedule data looks valid, False if it seems to be missing key information.
+		An empty schedule is valid when InfoMentor answered both requests: nothing planned (a holiday).
 		"""
 		if not schedule_days:
 			_LOGGER.warning(f"Schedule validation failed for pupil {pupil_id}: No schedule days returned")
@@ -1880,10 +1898,18 @@ class InfoMentorDataUpdateCoordinator(DataUpdateCoordinator):
 					 f"{days_with_data} with data, {days_with_timetable} with timetable, "
 					 f"{days_with_time_reg} with time registrations")
 		
-		# If we get absolutely no data for any day, this is likely an API failure
 		if days_with_data == 0:
-			_LOGGER.warning(f"Schedule validation failed for pupil {pupil_id}: No days contain any schedule data "
-						   f"(neither timetable entries nor time registrations)")
+			if timetable_answered and registrations_answered:
+				_LOGGER.info(f"InfoMentor has nothing planned for pupil {pupil_id} in these {len(schedule_days)} days")
+				return True
+			_LOGGER.warning(f"Schedule validation failed for pupil {pupil_id}: no schedule data and not every request was answered "
+						   f"(timetable: {timetable_answered}, time registrations: {registrations_answered})")
+			return False
+		
+		# A failed timetable request would turn school days into days off. Preschool
+		# pupils have no timetable to ask for, so only for pupils known to have lessons.
+		if not timetable_answered and self._has_upcoming_lessons(pupil_id):
+			_LOGGER.warning(f"Schedule validation failed for pupil {pupil_id}: the timetable request failed")
 			return False
 		
 		# If we have some data, the schedule is probably valid

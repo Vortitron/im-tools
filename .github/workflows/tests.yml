@@ -16,6 +16,6 @@ jobs:
       - name: Install test dependencies
         run: pip install pytest pytest-homeassistant-custom-component beautifulsoup4
       - name: Unit tests
-        run: pytest tests/test_school_data.py tests/test_check_in_out.py
+        run: pytest tests/test_school_data.py tests/test_check_in_out.py tests/test_schedule_answers.py
       - name: Home Assistant tests
         run: pytest tests/ha

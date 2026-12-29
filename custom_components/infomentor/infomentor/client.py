@@ -22,6 +22,17 @@ _LOGGER = logging.getLogger(__name__)
 CHECK_IN_OUT_RESTORE_TIMEOUT = 10
 
 
+# Keys a timetable response may keep its lessons under when it isn't a plain list
+TIMETABLE_ENTRY_KEYS = ('entries', 'events', 'items', 'data', 'timetableEntries', 'lessons')
+
+
+def is_empty_timetable_answer(data: Any) -> bool:
+	"""True when InfoMentor answered and there are no lessons (e.g. a holiday)."""
+	if isinstance(data, dict):
+		data = next((data[key] for key in TIMETABLE_ENTRY_KEYS if isinstance(data.get(key), list)), None)
+	return isinstance(data, list) and not data
+
+
 class InfoMentorClient:
 	"""Client for interacting with InfoMentor API."""
 	
@@ -37,6 +48,10 @@ class InfoMentorClient:
 		self.storage = storage
 		self.auth: Optional[InfoMentorAuth] = None
 		self.authenticated = False
+		# Whether InfoMentor answered the latest get_schedule() requests. The
+		# fetchers return [] both for "nothing planned" and for a failed request.
+		self.timetable_answered = False
+		self.registrations_answered = False
 		
 	async def __aenter__(self):
 		"""Async context manager entry."""
@@ -712,13 +727,18 @@ class InfoMentorClient:
 				if isinstance(data, list):
 					_LOGGER.debug(f"Got timetable data: List with {len(data)} items")
 					if not data:
-						_LOGGER.warning(f"Timetable API returned empty list for pupil {pupil_id} ({start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')})")
+						_LOGGER.debug(f"Timetable API returned empty list for pupil {pupil_id} ({start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')})")
 				elif isinstance(data, dict):
 					_LOGGER.debug(f"Got timetable data: Dict with keys {list(data.keys())}")
 				else:
 					_LOGGER.debug(f"Got timetable data: {type(data)}")
 				
-				return self._parse_timetable_from_api(data, pupil_id, start_date, end_date)
+				if is_empty_timetable_answer(data):
+					self.timetable_answered = True
+					return []
+				timetable_entries = self._parse_timetable_from_api(data, pupil_id, start_date, end_date)
+				self.timetable_answered = bool(timetable_entries)
+				return timetable_entries
 			elif resp.status in [401, 403]:
 				_LOGGER.warning(f"Authentication error for timetable (HTTP {resp.status}) - session may have expired")
 				raise InfoMentorAuthError("Session expired during timetable access")
@@ -800,6 +820,7 @@ class InfoMentorClient:
 			# The API ignores startDate/endDate and returns the Mon-Fri week containing
 			# `date`, so request every week in the range and combine the days.
 			week_days: List[Dict[str, Any]] = []
+			every_week_answered = True
 			week = start_date - timedelta(days=start_date.weekday())
 			while week <= end_date:
 				params = {
@@ -848,6 +869,8 @@ class InfoMentorClient:
 										f"endDateTime={sample_day.get('endDateTime')}, "
 										f"timeRegistrationId={sample_day.get('timeRegistrationId')}")
 					
+						if not isinstance(data.get('days'), list):
+							every_week_answered = False
 						week_days.extend(data.get('days', []))
 					elif resp.status in [401, 403]:
 						_LOGGER.warning(f"Authentication error for time registration (HTTP {resp.status}) - session may have expired")
@@ -866,11 +889,14 @@ class InfoMentorClient:
 							_LOGGER.info("Time registration GET failed with verb error, trying POST fallback...")
 							return await self._get_time_registration_post_fallback(pupil_id, start_date, end_date, time_reg_url)
 						if week_days:
+							every_week_answered = False
 							break  # keep the weeks we already have
 						raise InfoMentorAPIError(f"Time registrations HTTP {resp.status}")
 				week += timedelta(days=7)
 			
-			return self._parse_time_registration_from_api({'days': week_days}, pupil_id, start_date, end_date)
+			registrations = self._parse_time_registration_from_api({'days': week_days}, pupil_id, start_date, end_date)
+			self.registrations_answered = every_week_answered
+			return registrations
 					
 		except Exception as e:
 			_LOGGER.warning(f"Failed to get time registrations: {e}")
@@ -999,6 +1025,9 @@ class InfoMentorClient:
 			_LOGGER.error(f"Pupil ID {pupil_id} not found in authenticated pupils: {self.auth.pupil_ids}")
 			return []
 		
+		self.timetable_answered = False
+		self.registrations_answered = False
+		
 		# Switch to pupil context - don't proceed if switching fails
 		switch_success = await self.switch_pupil(pupil_id)
 		if not switch_success:
@@ -1069,12 +1098,14 @@ class InfoMentorClient:
 						return await self._get_timetable_hub_fallback(pupil_id, start_date, end_date)
 					data = await resp.json()
 					
-					if not data:
+					if is_empty_timetable_answer(data):
 						_LOGGER.debug(f"Timetable API returned empty list for pupil {pupil_id} ({start_str} to {end_str})")
+						self.timetable_answered = True
 						return []
 					
 					timetable_entries = self._parse_timetable_from_api(data, pupil_id, start_date, end_date)
 					if timetable_entries:
+						self.timetable_answered = True
 						_LOGGER.debug(f"Retrieved {len(timetable_entries)} timetable entries for pupil {pupil_id}")
 						return timetable_entries
 					_LOGGER.warning(f"Timetable API data for pupil {pupil_id} could not be parsed; trying hub fallback")
@@ -1447,7 +1478,7 @@ class InfoMentorClient:
 				_LOGGER.debug(f"Timetable API returned list with {len(entries)} entries")
 			elif isinstance(data, dict):
 				# API returned a dict, look for entries in various possible keys
-				for key in ['entries', 'events', 'items', 'data', 'timetableEntries', 'lessons']:
+				for key in TIMETABLE_ENTRY_KEYS:
 					if key in data and isinstance(data[key], list):
 						entries = data[key]
 						_LOGGER.debug(f"Found {len(entries)} entries in '{key}'")

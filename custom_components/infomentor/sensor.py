@@ -755,6 +755,10 @@ class InfoMentorChildTypeSensor(InfoMentorPupilSensorBase):
 		if "fritids" in time_reg_types:
 			return "school"  # Fritids indicates school child
 		
+		# Nothing planned at all (a holiday) says nothing about the child
+		if not time_reg_types:
+			return "unknown"
+		
 		# Default to preschool if no clear indicators
 		return "preschool"
 		
